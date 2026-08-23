@@ -1,0 +1,15 @@
+{
+  "_comment": "Defina suas contas aqui. Mesmo credentials.json serve para todas se for o mesmo projeto GCP (adicione cada email em OAuth consent > Test users). Para projetos distintos, use credentialsPath por conta.",
+  "accounts": [
+    {
+      "id": "pessoal",
+      "email": "voce.pessoal@gmail.com"
+    },
+    {
+      "id": "trabalho",
+      "email": "voce.trabalho@gmail.com",
+      "credentialsPath": "credentials.json",
+      "tokenPath": "tokens/trabalho.json"
+    }
+  ]
+}

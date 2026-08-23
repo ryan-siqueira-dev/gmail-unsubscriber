@@ -1,0 +1,15 @@
+node_modules/
+dist/
+credentials.json
+credentials.*.json
+token.json
+tokens/
+.env
+accounts.json
+state.json
+state.*.json
+report.csv
+report.*.csv
+manual-review.txt
+manual-review.*.txt
+*.log

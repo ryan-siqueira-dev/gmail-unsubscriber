@@ -1,0 +1,7 @@
+{
+  "_comment": "Domínios/emails que NUNCA devem ser desassinados. Use email completo ou domínio.",
+  "allowlist": [
+    "seu-banco@banco.com",
+    "importante@empresa.com"
+  ]
+}
