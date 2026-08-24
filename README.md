@@ -1,4 +1,4 @@
-# Email Remover — Desassinar Marketing via Gmail
+# Gmail Unsubscriber — Desassinar Marketing via Gmail
 
 Varre **toda a sua conta Gmail** e desassina automaticamente emails de marketing onde houver mecanismo programático disponível.
 
@@ -74,7 +74,7 @@ Mecanismos suportados, em ordem de prioridade:
 
 ```bash
 git clone <repo>
-cd email-remover
+cd gmail-unsubscriber
 
 npm install
 

@@ -170,7 +170,7 @@ async function runForAccount(account: Account | undefined, opts: RunOpts, resume
 async function main(): Promise<void> {
   const program = new Command();
   program
-    .name("email-remover")
+    .name("gmail-unsubscriber")
     .description("Varre o Gmail e desassina emails de marketing (--all cobre toda a conta)")
     .option("--all", "varrer toda a conta (pagina até o fim)", false)
     .option("--limit <n>", "limitar número de mensagens (ignorado com --all)", "50")

@@ -17,7 +17,7 @@ export interface UnsubscribeResult {
   error?: string;
 }
 
-const USER_AGENT = "Mozilla/5.0 (compatible; email-remover/1.0)";
+const USER_AGENT = "Mozilla/5.0 (compatible; gmail-unsubscriber/1.0)";
 
 // ---- helpers ----
 

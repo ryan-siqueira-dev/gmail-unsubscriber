@@ -1,7 +1,7 @@
 {
-  "name": "email-remover",
+  "name": "gmail-unsubscriber",
   "version": "1.0.0",
-  "description": "Desassina emails de marketing via Gmail API - full scan",
+  "description": "CLI em TypeScript que varre Gmail via API e cancela assinaturas via List-Unsubscribe, mailto e links no HTML",
   "type": "commonjs",
   "scripts": {
     "build": "tsc",
