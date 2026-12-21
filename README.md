@@ -223,7 +223,7 @@ npx tsx src/main.ts --all --yes --trash-after
 
 | Flag | Tipo | Default | Descrição |
 |------|------|---------|-----------|
-| `--all` | boolean | `false` | Varre **toda** a conta paginando até acabar (100 msgs/página). Sem `--all`, busca só `--limit` mensagens. |
+| `--all` | boolean | `false` | Varre **toda** a conta paginando até acabar (até 500 msgs/página). Sem `--all`, busca só `--limit` mensagens. |
 | `--limit <n>` | int | `50` | Limita o número de mensagens (ignorado quando `--all` está ativo). |
 | `--query "<q>"` | string | `""` | Filtro de busca Gmail. Ex: `"from:noreply"`, `"newer_than:1y"`, `"label:promotions"`. Ver [sintaxe Gmail](https://support.google.com/mail/answer/7190). |
 | `--dry-run` | boolean | `false` | Só lista e classifica — **não** faz unsubscribe, não move para lixeira, não cria filtros. |
@@ -292,7 +292,7 @@ npx tsx src/main.ts --all --resume --dry-run
 npx tsx src/main.ts --all --resume --yes --trash-after
 ```
 
-O progresso é salvo em `state.json` (ou `state.<id>.json` no modo multi-conta) a cada lote. Ao concluir com sucesso o `state.json` é removido.
+Durante `--all`, o programa salva os IDs uma vez e acrescenta o progresso e os resultados de cada lote em JSON Lines no arquivo de estado. Proteja esse arquivo, pois pode conter links pessoais. Use `--all --resume` com as mesmas opções para continuar da lista original. O último lote incompleto pode repetir ações. Estados antigos exigem reinício sem `--resume`. Ao concluir, o arquivo é removido.
 
 #### Allowlist customizada
 

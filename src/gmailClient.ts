@@ -18,9 +18,7 @@ export interface ParsedMessage {
 // ---------- helpers ----------
 
 function decodeBase64Url(data: string): string {
-  const b64 = data.replace(/-/g, "+").replace(/_/g, "/");
-  const pad = b64.length % 4 === 0 ? "" : "=".repeat(4 - (b64.length % 4));
-  return Buffer.from(b64 + pad, "base64").toString("utf-8");
+  return Buffer.from(data, "base64url").toString("utf8");
 }
 
 function getHeader(headers: gmail_v1.Schema$MessagePartHeader[] | undefined, name: string): string | null {
@@ -53,14 +51,6 @@ function extractBody(payload: gmail_v1.Schema$MessagePart | undefined): { html: 
       if (!text && nested.text) text = nested.text;
     }
   }
-  // fallback: if no html but has nested
-  if (!html && !text && parts.length > 0) {
-    for (const part of parts) {
-      const nested = extractBody(part);
-      if (nested.html) html = nested.html;
-      if (nested.text) text = nested.text;
-    }
-  }
   return { html, text };
 }
 
@@ -69,7 +59,9 @@ export function parseMessage(raw: gmail_v1.Schema$Message): ParsedMessage {
   const headerMap: Record<string, string> = {};
   for (const h of headers) if (h.name && h.value) headerMap[h.name.toLowerCase()] = h.value;
 
-  const body = extractBody(raw.payload);
+  // Most messages are classified from headers alone.
+  let body: ReturnType<typeof extractBody> | undefined;
+  const readBody = () => body ??= extractBody(raw.payload);
 
   return {
     id: raw.id!,
@@ -78,8 +70,8 @@ export function parseMessage(raw: gmail_v1.Schema$Message): ParsedMessage {
     from: getHeader(headers, "From") ?? "",
     subject: getHeader(headers, "Subject") ?? "",
     headers: headerMap,
-    htmlBody: body.html,
-    textBody: body.text,
+    get htmlBody() { return readBody().html; },
+    get textBody() { return readBody().text; },
     listUnsubscribe: getHeader(headers, "List-Unsubscribe"),
     listUnsubscribePost: getHeader(headers, "List-Unsubscribe-Post"),
   };
@@ -90,7 +82,7 @@ export function parseMessage(raw: gmail_v1.Schema$Message): ParsedMessage {
 export async function listAllMessages(
   gmail: gmail_v1.Gmail,
   query: string,
-  opts: { resumeToken?: string; onBatch?: (ids: string[]) => void } = {}
+  opts: { limit?: number; resumeToken?: string; onBatch?: (ids: string[]) => void } = {}
 ): Promise<string[]> {
   const allIds: string[] = [];
   let pageToken: string | undefined = opts.resumeToken || undefined;
@@ -100,9 +92,9 @@ export async function listAllMessages(
     const res = await gmail.users.messages.list({
       userId: "me",
       q: query || undefined,
-      maxResults: 100,
+      maxResults: Math.min(500, (opts.limit ?? Infinity) - allIds.length),
       pageToken,
-      fields: "messages(id,threadId),nextPageToken",
+      fields: "messages(id),nextPageToken",
     });
     const ids = (res.data.messages ?? []).map((m) => m.id!);
     allIds.push(...ids);
@@ -110,14 +102,14 @@ export async function listAllMessages(
     page++;
     console.log(`  página ${page}: +${ids.length} msgs (total ${allIds.length})${pageToken ? " ..." : ""}`);
     if (opts.onBatch && ids.length) opts.onBatch(ids);
-    if (pageToken) await sleep(200);
+    if (opts.limit && allIds.length >= opts.limit) break;
   } while (pageToken);
 
   return allIds;
 }
 
 export async function getMessage(gmail: gmail_v1.Gmail, id: string): Promise<ParsedMessage> {
-  const res = await gmail.users.messages.get({ userId: "me", id, format: "full" });
+  const res = await gmail.users.messages.get({ userId: "me", id, format: "full", fields: "id,threadId,labelIds,payload" });
   return parseMessage(res.data);
 }
 
@@ -127,8 +119,9 @@ export async function getMessagesBatch(
   ids: string[],
   concurrency = 5
 ): Promise<ParsedMessage[]> {
-  const results: ParsedMessage[] = [];
+  const results: Array<ParsedMessage | undefined> = new Array(ids.length);
   let idx = 0;
+  const workerCount = Math.max(0, Math.min(Math.floor(concurrency) || 0, ids.length));
 
   async function worker(): Promise<void> {
     while (idx < ids.length) {
@@ -138,7 +131,7 @@ export async function getMessagesBatch(
       while (true) {
         try {
           const msg = await getMessage(gmail, id);
-          results.push(msg);
+          results[cur] = msg;
           break;
         } catch (err: unknown) {
           const status = (err as { code?: number })?.code;
@@ -146,6 +139,7 @@ export async function getMessagesBatch(
             await sleep(1000 * (4 - retries));
             continue;
           }
+          if (status !== 404) throw err;
           console.error(`  falha ao buscar ${id}:`, (err as Error).message);
           break;
         }
@@ -153,9 +147,9 @@ export async function getMessagesBatch(
     }
   }
 
-  const workers = Array.from({ length: Math.min(concurrency, ids.length) }, () => worker());
+  const workers = Array.from({ length: workerCount }, () => worker());
   await Promise.all(workers);
-  return results;
+  return results.filter((msg): msg is ParsedMessage => msg !== undefined);
 }
 
 function sleep(ms: number): Promise<void> {

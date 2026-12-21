@@ -29,10 +29,9 @@ export function loadAllowlist(allowlistPath?: string): void {
 
 function isAllowed(from: string): boolean {
   const f = from.toLowerCase();
-  return allowlist.some((entry) => {
-    if (entry.includes("@")) return f.includes(entry);
-    return f.includes(entry);
-  });
+  // Both allowlist entry types have historically used substring matching.
+  for (const entry of allowlist) if (f.includes(entry)) return true;
+  return false;
 }
 
 export function parseListUnsubscribe(headerValue: string | null): string[] {
@@ -93,17 +92,19 @@ export function detectMarketing(msg: ParsedMessage): Detection {
   }
 
   // 4. Keywords em From / Subject
-  const haystack = `${msg.from} ${msg.subject}`.toLowerCase();
-  for (const kw of KEYWORDS) {
-    if (haystack.includes(kw)) {
-      score += 1;
-      reasons.push(`keyword:${kw}`);
-      break; // conta apenas 1x para não inflar
-    }
-  }
-  // conta keywords adicionais no subject separadamente (opcional, leve)
+  const fromLower = msg.from.toLowerCase();
   const subjectLower = msg.subject.toLowerCase();
-  const extraKeywords = KEYWORDS.filter((k) => subjectLower.includes(k));
+  let firstKeyword: string | undefined;
+  const extraKeywords: string[] = [];
+  for (const kw of KEYWORDS) {
+    const inSubject = subjectLower.includes(kw);
+    if (firstKeyword === undefined && (inSubject || fromLower.includes(kw))) firstKeyword = kw;
+    if (inSubject) extraKeywords.push(kw);
+  }
+  if (firstKeyword !== undefined) {
+    score += 1;
+    reasons.push(`keyword:${firstKeyword}`);
+  }
   if (extraKeywords.length > 1) {
     // já contou 1 acima, adiciona +1 se tiver 2+
     score += 1;

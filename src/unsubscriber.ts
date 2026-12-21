@@ -1,7 +1,7 @@
-import * as cheerio from "cheerio";
-import { gmail_v1 } from "googleapis";
-import { ParsedMessage } from "./gmailClient";
-import { Detection, parseListUnsubscribe } from "./detector";
+import type { gmail_v1 } from "googleapis";
+import type { ParsedMessage } from "./gmailClient";
+import { parseListUnsubscribe } from "./detector";
+import type { Detection } from "./detector";
 
 export type UnsubscribeMethod = "one-click" | "http-get" | "mailto" | "body-link" | "manual";
 export type UnsubscribeStatus = "success" | "failed" | "manual-review" | "skipped";
@@ -35,20 +35,19 @@ async function fetchWithTimeout(url: string, opts: RequestInit = {}, timeoutMs =
   }
 }
 
-function extractBodyUnsubscribeLink(html: string): string | null {
+async function extractBodyUnsubscribeLink(html: string): Promise<string | null> {
   if (!html) return null;
+  const cheerio = await import("cheerio");
   const $ = cheerio.load(html);
   let found: string | null = null;
   $("a").each((_, el) => {
-    if (found) return;
     const href = $(el).attr("href");
     const text = $(el).text();
     if (!href) return;
     const combined = `${href} ${text}`.toLowerCase();
     if (/unsubscribe|descadast|remover.*inscri|gerenciar.*prefer|cancelar.*inscri|opt.?out/i.test(combined)) {
-      // prefere https
-      if (href.startsWith("http")) found = href;
-      else if (!found) found = href;
+      found = href;
+      return false;
     }
   });
   return found;
@@ -114,7 +113,7 @@ export async function unsubscribe(
   }
 
   // 3. Fallback: extrai link do HTML body
-  const bodyLink = extractBodyUnsubscribeLink(msg.htmlBody);
+  const bodyLink = await extractBodyUnsubscribeLink(msg.htmlBody);
   if (bodyLink && (bodyLink.startsWith("http://") || bodyLink.startsWith("https://"))) {
     try {
       const res = await fetchWithTimeout(bodyLink, { headers: { "User-Agent": USER_AGENT } });
