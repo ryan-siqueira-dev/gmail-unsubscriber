@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { startScan, resumeScan, recordBatch } from "./checkpoint";
 import * as fs from "fs";
 import * as path from "path";
 import * as readline from "readline";
@@ -22,19 +23,6 @@ function manualReviewPath(account?: Account): string {
   return path.resolve("manual-review.txt");
 }
 
-interface State { lastPageToken?: string; processedIds: string[] }
-
-function loadState(account?: Account): State | null {
-  const p = statePath(account);
-  if (fs.existsSync(p)) {
-    try { return JSON.parse(fs.readFileSync(p, "utf-8")); } catch { return null; }
-  }
-  return null;
-}
-function saveState(state: State, account?: Account): void {
-  fs.writeFileSync(statePath(account), JSON.stringify(state, null, 2));
-}
-
 async function confirm(question: string): Promise<boolean> {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   return new Promise((resolve) => {
@@ -51,33 +39,41 @@ function escapeCsv(v: string): string {
 }
 
 interface RunOpts {
+  resume: boolean; allowlist: string;
   all: boolean; limit: string; query: string; dryRun: boolean; yes: boolean;
   trashAfter: boolean; concurrency: string;
 }
 
-async function runForAccount(account: Account | undefined, opts: RunOpts, resumeToken?: string): Promise<{ results: UnsubscribeResult[]; total: number; marketingCount: number }> {
+async function runForAccount(account: Account | undefined, opts: RunOpts): Promise<{ results: UnsubscribeResult[]; total: number; marketingCount: number }> {
   const label = account ? `[${account.id} - ${account.email}]` : "[single]";
   console.log(`\n${"=".repeat(60)}`);
   console.log(`Conta: ${label}`);
   console.log("=".repeat(60));
 
-  const limit = parseInt(opts.limit, 10);
-  const concurrency = parseInt(opts.concurrency, 10) || 5;
+  const limit = Number(opts.limit);
+  const concurrency = Number(opts.concurrency);
 
   console.log("Autenticando no Gmail...");
   const gmail = await getGmailClient(account);
   console.log("Autenticado!\n");
 
   console.log(`Listando mensagens${opts.query ? ` (query: "${opts.query}")` : " (toda a conta)"} ...`);
+  const file = statePath(account);
+  const context = {
+    query: opts.query, dryRun: opts.dryRun, trashAfter: opts.trashAfter,
+    email: account?.email, allowlist: path.resolve(opts.allowlist),
+  };
+  const saved = opts.all && opts.resume ? resumeScan(file, context) : undefined;
   let ids: string[];
-  if (opts.all) {
-    ids = await listAllMessages(gmail, opts.query, { resumeToken });
-    saveState({ processedIds: ids }, account);
+  if (saved) {
+    ids = saved.ids;
+    console.log(`Retomando após ${saved.offset} mensagens.`);
+  } else if (opts.all) {
+    ids = await listAllMessages(gmail, opts.query);
+    if (ids.length) startScan(file, context, ids);
+    else if (fs.existsSync(file)) fs.unlinkSync(file);
   } else {
-    const res = await gmail.users.messages.list({
-      userId: "me", q: opts.query || undefined, maxResults: limit, fields: "messages(id),nextPageToken",
-    });
-    ids = (res.data.messages ?? []).map((m) => m.id!);
+    ids = await listAllMessages(gmail, opts.query, { limit });
   }
 
   if (ids.length === 0) {
@@ -87,10 +83,11 @@ async function runForAccount(account: Account | undefined, opts: RunOpts, resume
   console.log(`\nEncontradas ${ids.length} mensagens. Analisando...\n`);
 
   const BATCH = 20;
-  const results: UnsubscribeResult[] = [];
-  let marketingCount = 0;
+  const results: UnsubscribeResult[] = saved?.results ?? [];
+  let marketingCount = results.length;
 
-  for (let i = 0; i < ids.length; i += BATCH) {
+  for (let i = saved?.offset ?? 0; i < ids.length; i += BATCH) {
+    const before = results.length;
     const batchIds = ids.slice(i, i + BATCH);
     const messages = await getMessagesBatch(gmail, batchIds, concurrency);
 
@@ -122,7 +119,7 @@ async function runForAccount(account: Account | undefined, opts: RunOpts, resume
       }
     }
 
-    if (opts.all) saveState({ processedIds: ids.slice(0, i + batchIds.length) }, account);
+    if (opts.all) recordBatch(file, batchIds.length, results.slice(before));
     console.log(`  progresso: ${Math.min(i + BATCH, ids.length)}/${ids.length} | marketing: ${marketingCount} | resultados: ${results.length}\n`);
   }
 
@@ -196,6 +193,13 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
+  if (opts.resume && !opts.all) throw new Error("--resume requer --all.");
+  if (!Number.isSafeInteger(Number(opts.concurrency)) || Number(opts.concurrency) < 1) {
+    throw new Error("--concurrency deve ser um inteiro positivo.");
+  }
+  if (!opts.all && (!Number.isSafeInteger(Number(opts.limit)) || Number(opts.limit) < 1)) {
+    throw new Error("--limit deve ser um inteiro positivo.");
+  }
   loadAllowlist(opts.allowlist);
 
   // Resolver contas
@@ -225,6 +229,7 @@ async function main(): Promise<void> {
   }
 
   const runOpts: RunOpts = {
+    resume: opts.resume, allowlist: opts.allowlist,
     all: opts.all,
     limit: opts.limit,
     query: opts.query,
@@ -248,17 +253,8 @@ async function main(): Promise<void> {
   let grandManual = 0;
 
   for (const account of accountsToRun) {
-    let resumeToken: string | undefined;
-    if (opts.resume) {
-      const state = loadState(account);
-      if (state?.lastPageToken) {
-        resumeToken = state.lastPageToken;
-        console.log(`Retomando ${account ? account.id : "single"} de pageToken salvo (${state.processedIds.length} já processados)`);
-      }
-    }
-
     try {
-      const { results, total, marketingCount } = await runForAccount(account, runOpts, resumeToken);
+      const { results, total, marketingCount } = await runForAccount(account, runOpts);
       grandTotal += total;
       grandMarketing += marketingCount;
       grandSuccess += results.filter((r) => r.status === "success").length;

@@ -2,7 +2,7 @@ import * as fs from "fs";
 import * as path from "path";
 import * as http from "http";
 import { OAuth2Client } from "google-auth-library";
-import { google, gmail_v1 } from "googleapis";
+import type { gmail_v1 } from "googleapis";
 import { Account, resolveCredentialsPath, resolveTokenPath } from "./config";
 
 const SCOPES = [
@@ -127,5 +127,6 @@ export async function getAuthenticatedClient(account?: Account): Promise<OAuth2C
 
 export async function getGmailClient(account?: Account): Promise<gmail_v1.Gmail> {
   const auth = await getAuthenticatedClient(account);
+  const { google } = await import("googleapis");
   return google.gmail({ version: "v1", auth });
 }
