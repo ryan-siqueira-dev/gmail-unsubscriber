@@ -4,6 +4,7 @@ import { gmail_v1 } from "googleapis";
 
 export interface ParsedMessage {
   id: string;
+  receivedAt?: number;
   threadId: string;
   labelIds: string[];
   from: string;
@@ -57,7 +58,7 @@ function extractBody(payload: gmail_v1.Schema$MessagePart | undefined): { html: 
 export function parseMessage(raw: gmail_v1.Schema$Message): ParsedMessage {
   const headers = raw.payload?.headers ?? [];
   const headerMap: Record<string, string> = {};
-  for (const h of headers) if (h.name && h.value) headerMap[h.name.toLowerCase()] = h.value;
+  for (const h of headers) if (h.name && h.value) headerMap[h.name.toLowerCase()] ??= h.value;
 
   // Most messages are classified from headers alone.
   let body: ReturnType<typeof extractBody> | undefined;
@@ -65,6 +66,7 @@ export function parseMessage(raw: gmail_v1.Schema$Message): ParsedMessage {
 
   return {
     id: raw.id!,
+    receivedAt: Number(raw.internalDate) || undefined,
     threadId: raw.threadId!,
     labelIds: raw.labelIds ?? [],
     from: getHeader(headers, "From") ?? "",
@@ -109,7 +111,7 @@ export async function listAllMessages(
 }
 
 export async function getMessage(gmail: gmail_v1.Gmail, id: string): Promise<ParsedMessage> {
-  const res = await gmail.users.messages.get({ userId: "me", id, format: "full", fields: "id,threadId,labelIds,payload" });
+  const res = await gmail.users.messages.get({ userId: "me", id, format: "full", fields: "id,internalDate,threadId,labelIds,payload" });
   return parseMessage(res.data);
 }
 

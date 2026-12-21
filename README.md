@@ -1,6 +1,17 @@
-# Gmail Unsubscriber — Desassinar Marketing via Gmail
+# Gmail Unsubscriber — Assinaturas no Gmail e IMAP
 
-Varre **toda a sua conta Gmail** e desassina automaticamente emails de marketing onde houver mecanismo programático disponível.
+Classifica mensagens, identifica listas recorrentes e solicita cancelamentos. Para Outlook, Yahoo e outros provedores, veja [Configuração IMAP](IMAP.md). O passo a passo do Google abaixo só se aplica à API Gmail.
+
+Comece com `npm run dev -- --dry-run --limit 50`. Revise o relatório antes de autorizar ações reais.
+
+### Como as decisões são tomadas
+
+- Regras multilíngues separam marketing, mensagens essenciais, suspeitas de spam e outras mensagens. Sinais bancários, fiscais, de compra ou de segurança têm prioridade sobre promoções. A classificação pode errar. Inclua endereços importantes na allowlist.
+- O primeiro Authentication-Results deve vir do servidor confiável e indicar DMARC aprovado para o domínio do remetente. Isso não garante que a empresa seja legítima. Links e redirecionamentos exigem HTTPS no mesmo domínio registrável, DNS público e porta padrão.
+- O resultado `success` exige texto de confirmação na página. Um HTTP 200 sozinho vai para revisão. Pedidos por e-mail ficam `pending`. A ferramenta não executa JavaScript e deixa login, CAPTCHA e formulários complexos para revisão.
+- O histórico privado em `.subscriptions/` separa contas e identifica cada assinatura pelo endereço e List-ID, quando presente. Um pedido enviado ou confirmado não é repetido. Se outra campanha chegar depois, a próxima varredura sinaliza a recorrência.
+- Com `--block-unresolved`, marketing autenticado sem solução automática ou recorrente após o pedido vai para a lixeira. O bloqueio local persiste nas próximas execuções reais, mesmo sem a opção. Ele só age durante a varredura. Para impedir novas ações, adicione o endereço à allowlist. Para restaurar mensagens, use a lixeira do provedor. Proteja o histórico e os relatórios, que podem conter dados pessoais.
+
 
 Mecanismos suportados, em ordem de prioridade:
 
@@ -42,7 +53,7 @@ Mecanismos suportados, em ordem de prioridade:
 
 ## Pré-requisitos
 
-- **Node.js >= 18**
+- **Node.js >= 20.18.1**
 - **Conta Google com Gmail**
 - Acesso ao [Google Cloud Console](https://console.cloud.google.com) para criar o OAuth Client (apenas na primeira vez)
 
@@ -65,7 +76,7 @@ Mecanismos suportados, em ordem de prioridade:
 
 > **Scopes usados:**
 > - `gmail.readonly` — ler mensagens e headers
-> - `gmail.modify` — mover para lixeira e criar filtros
+> - `gmail.modify` — mover para lixeira
 > - `gmail.send` — enviar `mailto:` de unsubscribe
 
 ---
@@ -142,8 +153,8 @@ Lista de domínios/emails que **nunca** devem ser desassinados. Edite [`src/allo
 }
 ```
 
-- Entrada com `@` → compara email exato (substring case-insensitive no `From`)
-- Entrada sem `@` → compara domínio (substring no `From`)
+- Entrada com `@` → compara email exato sem distinguir maiúsculas
+- Entrada sem `@` → compara o domínio exato, sem incluir subdomínios
 - Entradas começando com `_` são ignoradas (útil para comentários)
 
 Você pode apontar outro arquivo com `--allowlist <caminho>`.
@@ -228,7 +239,10 @@ npx tsx src/main.ts --all --yes --trash-after
 | `--query "<q>"` | string | `""` | Filtro de busca Gmail. Ex: `"from:noreply"`, `"newer_than:1y"`, `"label:promotions"`. Ver [sintaxe Gmail](https://support.google.com/mail/answer/7190). |
 | `--dry-run` | boolean | `false` | Só lista e classifica — **não** faz unsubscribe, não move para lixeira, não cria filtros. |
 | `--yes` | boolean | `false` | Pula a confirmação interativa `Continuar? [y/N]`. |
-| `--trash-after` | boolean | `false` | Após unsubscribe com sucesso, move a mensagem para a lixeira (`gmail.users.messages.trash`) e cria um filtro para mandar futuros do mesmo domínio para a lixeira. |
+| `--trash-after` | boolean | `false` | Move apenas a mensagem cujo cancelamento foi confirmado. |
+| `--block-unresolved` | boolean | `false` | Registra bloqueios locais persistentes para casos não resolvidos. |
+| `--confirm-forms` | boolean | `false` | Envia um formulário POST simples de cancelamento na mesma origem. |
+| `--trusted-authserv <host>` | string | vazio | Identificador do servidor de autenticação confiável para IMAP. |
 | `--allowlist <path>` | string | `src/allowlist.json` | Caminho alternativo para o arquivo de allowlist. |
 | `--concurrency <n>` | int | `5` | Concorrência ao buscar mensagens em lote (`getMessagesBatch`). Aumente com cautela (rate-limit 429). |
 | `--resume` | boolean | `false` | Retoma de onde parou usando `state.json` (útil se a execução foi interrompida). |
@@ -363,7 +377,7 @@ src/auth.ts          OAuth2 (google-auth-library) — credenciais, token, servid
 src/config.ts        Multi-conta — load/resolve de accounts.json, credentials e tokens por conta
 src/gmailClient.ts   Gmail API — listAllMessages (paginação), getMessagesBatch (concorrência + retry 429)
 src/detector.ts      Heurística de marketing — score, keywords, List-Unsubscribe, labels, allowlist
-src/unsubscriber.ts  Unsubscribe — one-click/mailto/http-get/body-link + trashAndFilter
+src/unsubscriber.ts  Unsubscribe — one-click/mailto/http-get/body-link
 src/allowlist.json   Domínios/emails protegidos
 ```
 
@@ -376,7 +390,7 @@ src/allowlist.json   Domínios/emails protegidos
    - Lista IDs (`listAllMessages` paginado ou `messages.list` com `--limit`)
    - Em lotes de 20, busca mensagens (`getMessagesBatch` com `--concurrency`, retry em 429/500/503)
    - Classifica cada mensagem (`detectMarketing` — score >= 2 = marketing)
-   - Se `--dry-run` → só loga; senão chama `unsubscribe` → `trashAndFilter` se `--trash-after`
+   - Se `--dry-run` → só loga; senão chama `unsubscribe` e aplica as opções de lixeira
    - Salva `state.json` a cada lote (se `--all`)
 4. Gera `report.csv` e `manual-review.txt`, imprime resumo
 
@@ -385,7 +399,7 @@ src/allowlist.json   Domínios/emails protegidos
 ## Limitações
 
 - **Login/captcha/página de preferências:** unsubscribe que exige autenticação no site do remetente não é automatizável com segurança — esses casos vão para `manual-review.txt`.
-- **Filtros Gmail:** a criação de filtro via API é *best-effort*; duplicatas são ignoradas silenciosamente e nem todos os domínios geram filtro (regex de domínio pode não casar).
+- **Bloqueio local:** a ferramenta não cria mais filtros por domínio. Filtros de versões anteriores continuam ativos até serem removidos no Gmail.
 - **Rate limits:** a Gmail API pode retornar `429`. O `getMessagesBatch` faz retry com backoff (até 3 tentativas). Se ainda assim houver muitos `429`, reduza `--concurrency`.
 - **Porta 3000:** o callback OAuth usa `http://localhost:3000/oauth2callback`. Se a porta estiver ocupada, a autorização falha.
 - **Projeto em modo teste:** enquanto o OAuth consent screen estiver em *Testing*, o token expira em 7 dias e só emails em *Test users* podem autorizar. Para uso contínuo, publique o app ou reautorize.

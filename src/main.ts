@@ -6,8 +6,10 @@ import * as readline from "readline";
 import { Command } from "commander";
 import { getGmailClient } from "./auth";
 import { listAllMessages, getMessagesBatch } from "./gmailClient";
-import { detectMarketing, loadAllowlist } from "./detector";
-import { unsubscribe, trashAndFilter, UnsubscribeResult } from "./unsubscriber";
+import { loadAllowlist } from "./detector";
+import { History } from "./history";
+import { manager } from "./manager";
+import type { UnsubscribeResult } from "./unsubscriber";
 import { loadAccounts, findAccount, Account } from "./config";
 
 function statePath(account?: Account): string {
@@ -34,11 +36,13 @@ async function confirm(question: string): Promise<boolean> {
 }
 
 function escapeCsv(v: string): string {
+  if (/^\s*[=+@-]/.test(v)) v = "'" + v;
   if (v.includes(",") || v.includes('"') || v.includes("\n")) return `"${v.replace(/"/g, '""')}"`;
   return v;
 }
 
 interface RunOpts {
+  confirmForms: boolean; blockUnresolved: boolean; trustedAuthserv?: string;
   resume: boolean; allowlist: string;
   all: boolean; limit: string; query: string; dryRun: boolean; yes: boolean;
   trashAfter: boolean; concurrency: string;
@@ -53,128 +57,130 @@ async function runForAccount(account: Account | undefined, opts: RunOpts): Promi
   const limit = Number(opts.limit);
   const concurrency = Number(opts.concurrency);
 
-  console.log("Autenticando no Gmail...");
-  const gmail = await getGmailClient(account);
-  console.log("Autenticado!\n");
+  const imap = account?.provider === "imap" ? await (await import("./imap")).openImap(account) : undefined;
+  try {
+    const gmail = imap ? undefined : await getGmailClient(account);
+    const email = gmail ? (await gmail.users.getProfile({userId: "me"})).data.emailAddress : account?.email;
+    if (!email || (account && email.toLowerCase() !== account.email.toLowerCase())) {
+      throw new Error("Conta autenticada diferente da configurada.");
+    }
+    const authserv = imap ? opts.trustedAuthserv ?? "" : "mx.google.com";
+    const list = (limit?: number) => imap ? imap.list(opts.query, limit) : listAllMessages(gmail!, opts.query, { limit });
+    const batch = (ids: string[]) => imap ? imap.batch(ids) : getMessagesBatch(gmail!, ids, concurrency);
+    const trash = async (id: string) => {
+      if (imap) return imap.trash(id);
+      await gmail!.users.messages.trash({userId: "me", id});
+    };
+    const history = new History(email);
+    console.log(`Listando mensagens${opts.query ? ` (query: "${opts.query}")` : " (toda a conta)"} ...`);
+    const file = statePath(account);
+    const context = {
+      query: opts.query, dryRun: opts.dryRun, trashAfter: opts.trashAfter,
+      email, authserv, host: account?.imapHost, confirmForms: opts.confirmForms,
+      blockUnresolved: opts.blockUnresolved, allowlist: path.resolve(opts.allowlist),
+    };
+    const saved = opts.all && opts.resume ? resumeScan(file, context) : undefined;
+    let ids: string[];
+    if (saved) {
+      ids = saved.ids;
+      console.log(`Retomando após ${saved.offset} mensagens.`);
+    } else if (opts.all) {
+      ids = await list();
+      if (ids.length) startScan(file, context, ids);
+      else if (fs.existsSync(file)) fs.unlinkSync(file);
+    } else {
+      ids = await list(limit);
+    }
 
-  console.log(`Listando mensagens${opts.query ? ` (query: "${opts.query}")` : " (toda a conta)"} ...`);
-  const file = statePath(account);
-  const context = {
-    query: opts.query, dryRun: opts.dryRun, trashAfter: opts.trashAfter,
-    email: account?.email, allowlist: path.resolve(opts.allowlist),
-  };
-  const saved = opts.all && opts.resume ? resumeScan(file, context) : undefined;
-  let ids: string[];
-  if (saved) {
-    ids = saved.ids;
-    console.log(`Retomando após ${saved.offset} mensagens.`);
-  } else if (opts.all) {
-    ids = await listAllMessages(gmail, opts.query);
-    if (ids.length) startScan(file, context, ids);
-    else if (fs.existsSync(file)) fs.unlinkSync(file);
-  } else {
-    ids = await listAllMessages(gmail, opts.query, { limit });
-  }
+    if (ids.length === 0) {
+      console.log("Nenhuma mensagem encontrada.");
+      return { results: [], total: 0, marketingCount: 0 };
+    }
+    console.log(`\nEncontradas ${ids.length} mensagens. Analisando...\n`);
 
-  if (ids.length === 0) {
-    console.log("Nenhuma mensagem encontrada.");
-    return { results: [], total: 0, marketingCount: 0 };
-  }
-  console.log(`\nEncontradas ${ids.length} mensagens. Analisando...\n`);
+    const BATCH = 20;
+    const results: UnsubscribeResult[] = saved?.results ?? [];
+    const { processMessage, counts } = manager({...opts, authserv}, history, trash, gmail, results);
+    let marketingCount = results.length;
 
-  const BATCH = 20;
-  const results: UnsubscribeResult[] = saved?.results ?? [];
-  let marketingCount = results.length;
-
-  for (let i = saved?.offset ?? 0; i < ids.length; i += BATCH) {
-    const before = results.length;
-    const batchIds = ids.slice(i, i + BATCH);
-    const messages = await getMessagesBatch(gmail, batchIds, concurrency);
-
-    for (const msg of messages) {
-      const detection = detectMarketing(msg);
-      if (!detection.isMarketing) continue;
-      marketingCount++;
-
-      const shortFrom = msg.from.slice(0, 50);
-      const shortSubj = msg.subject.slice(0, 60);
-
-      if (opts.dryRun) {
-        console.log(`[DRY-RUN] ${shortFrom} | ${shortSubj} | score=${detection.score} [${detection.reasons.join(", ")}] | url=${detection.unsubscribeUrl ?? "body"}`);
-        results.push({
-          messageId: msg.id, from: msg.from, subject: msg.subject,
-          method: "manual", status: "skipped", url: detection.unsubscribeUrl ?? undefined, error: `dry-run score=${detection.score}`,
-        });
-        continue;
+    for (let i = saved?.offset ?? 0; i < ids.length; i += BATCH) {
+      const before = results.length;
+      const batchIds = ids.slice(i, i + BATCH);
+      const messages = await batch(batchIds);
+      for (const msg of messages) {
+        const result = await processMessage(msg);
+        if (!result) continue;
+        results.push(result);
+        marketingCount++;
+        console.log(`[${result.status}] ${msg.from.slice(0, 50)} | ${msg.subject.slice(0, 60)} | ${result.error ?? result.method}`);
       }
 
-      console.log(`→ ${shortFrom} | ${shortSubj} | score=${detection.score}`);
-      const r = await unsubscribe(msg, detection, gmail);
-      const icon = r.status === "success" ? "✓" : r.status === "manual-review" ? "⚠" : "✗";
-      console.log(`  ${icon} ${r.method} -> ${r.status}${r.url ? ` (${r.url.slice(0,80)})` : ""}${r.error ? ` err:${r.error.slice(0,80)}` : ""}`);
-      results.push(r);
+      if (opts.all) recordBatch(file, batchIds.length, results.slice(before));
+      console.log(`  progresso: ${Math.min(i + BATCH, ids.length)}/${ids.length} | marketing: ${marketingCount} | resultados: ${results.length}\n`);
+    }
 
-      if (r.status === "success" && opts.trashAfter) {
-        try { await trashAndFilter(gmail, msg); } catch (e) { console.warn(`  falha ao mover para lixeira: ${(e as Error).message}`); }
+    console.log("Classificação nesta execução", counts);
+    const pending = results.filter(r => r.status === "pending").length;
+    const blocked = results.filter(r => r.status === "blocked").length;
+    console.log(`Pedidos sem confirmação: ${pending} | bloqueados: ${blocked}`);
+    const success = results.filter((r) => r.status === "success").length;
+    const failed = results.filter((r) => r.status === "failed").length;
+    const manual = results.filter((r) => r.status === "manual-review").length;
+    const skipped = results.filter((r) => r.status === "skipped").length;
+
+    console.log("\n" + "-".repeat(60));
+    console.log(`Resumo ${label}: total varrido ${ids.length} | marketing ${marketingCount}`);
+    console.log(`  ✓ ${success} desassinados | ✗ ${failed} falhas | ⚠ ${manual} revisão manual | ○ ${skipped} dry-run/skipped`);
+    console.log("-".repeat(60));
+
+    if (results.length) {
+      console.table(results.map((r) => ({
+        from: r.from.slice(0, 30), subject: r.subject.slice(0, 30),
+        method: r.method, status: r.status, url: (r.url ?? "").slice(0, 40),
+      })));
+    }
+
+    if (results.length) {
+      const csvRows = ["messageId,from,subject,method,status,url,error"];
+      for (const r of results) csvRows.push([r.messageId, escapeCsv(r.from), escapeCsv(r.subject), r.method, r.status, escapeCsv(r.url ?? ""), escapeCsv(r.error ?? "")].join(","));
+      const rp = reportPath(account);
+      fs.writeFileSync(rp, csvRows.join("\n"), { mode: 0o600 });
+      console.log(`Relatório salvo em ${path.basename(rp)}`);
+
+      const manualItems = results.filter((r) => r.status === "manual-review");
+      if (manualItems.length) {
+        const lines = manualItems.map((r) => `${r.from} | ${r.subject} | ${r.url ?? "(sem URL)"} | id:${r.messageId}`);
+        const mp = manualReviewPath(account);
+        fs.writeFileSync(mp, lines.join("\n"), { mode: 0o600 });
+        console.log(`Revisão manual salva em ${path.basename(mp)} (${manualItems.length} itens)`);
       }
     }
 
-    if (opts.all) recordBatch(file, batchIds.length, results.slice(before));
-    console.log(`  progresso: ${Math.min(i + BATCH, ids.length)}/${ids.length} | marketing: ${marketingCount} | resultados: ${results.length}\n`);
-  }
-
-  const success = results.filter((r) => r.status === "success").length;
-  const failed = results.filter((r) => r.status === "failed").length;
-  const manual = results.filter((r) => r.status === "manual-review").length;
-  const skipped = results.filter((r) => r.status === "skipped").length;
-
-  console.log("\n" + "-".repeat(60));
-  console.log(`Resumo ${label}: total varrido ${ids.length} | marketing ${marketingCount}`);
-  console.log(`  ✓ ${success} desassinados | ✗ ${failed} falhas | ⚠ ${manual} revisão manual | ○ ${skipped} dry-run/skipped`);
-  console.log("-".repeat(60));
-
-  if (results.length) {
-    console.table(results.map((r) => ({
-      from: r.from.slice(0, 30), subject: r.subject.slice(0, 30),
-      method: r.method, status: r.status, url: (r.url ?? "").slice(0, 40),
-    })));
-  }
-
-  if (results.length) {
-    const csvRows = ["messageId,from,subject,method,status,url,error"];
-    for (const r of results) csvRows.push([r.messageId, escapeCsv(r.from), escapeCsv(r.subject), r.method, r.status, escapeCsv(r.url ?? ""), escapeCsv(r.error ?? "")].join(","));
-    const rp = reportPath(account);
-    fs.writeFileSync(rp, csvRows.join("\n"));
-    console.log(`Relatório salvo em ${path.basename(rp)}`);
-
-    const manualItems = results.filter((r) => r.status === "manual-review");
-    if (manualItems.length) {
-      const lines = manualItems.map((r) => `${r.from} | ${r.subject} | ${r.url ?? "(sem URL)"} | id:${r.messageId}`);
-      const mp = manualReviewPath(account);
-      fs.writeFileSync(mp, lines.join("\n"));
-      console.log(`Revisão manual salva em ${path.basename(mp)} (${manualItems.length} itens)`);
+    if (opts.all) {
+      const sp = statePath(account);
+      if (fs.existsSync(sp)) fs.unlinkSync(sp);
     }
-  }
 
-  if (opts.all) {
-    const sp = statePath(account);
-    if (fs.existsSync(sp)) fs.unlinkSync(sp);
+    return { results, total: ids.length, marketingCount };
+  } finally {
+    await imap?.close();
   }
-
-  return { results, total: ids.length, marketingCount };
 }
 
 async function main(): Promise<void> {
   const program = new Command();
   program
     .name("gmail-unsubscriber")
-    .description("Varre o Gmail e desassina emails de marketing (--all cobre toda a conta)")
+    .description("Varre Gmail e IMAP e desassina emails de marketing (--all cobre toda a conta)")
     .option("--all", "varrer toda a conta (pagina até o fim)", false)
     .option("--limit <n>", "limitar número de mensagens (ignorado com --all)", "50")
     .option("--query <q>", 'query Gmail (ex: "newer_than:1y")', "")
     .option("--dry-run", "apenas lista, não executa unsubscribe", false)
     .option("--yes", "pula confirmação interativa", false)
-    .option("--trash-after", "após unsubscribe com sucesso, move para lixeira e cria filtro", false)
+    .option("--trash-after", "move a mensagem confirmada para a lixeira", false)
+    .option("--confirm-forms", "permite confirmar formulários simples de cancelamento", false)
+    .option("--block-unresolved", "bloqueia localmente listas sem confirmação e move marketing à lixeira", false)
+    .option("--trusted-authserv <host>", "servidor de autenticação confiável do provedor IMAP")
     .option("--allowlist <path>", "caminho do allowlist.json", "src/allowlist.json")
     .option("--resume", "retoma de onde parou (state.json)", false)
     .option("--concurrency <n>", "concorrência para buscar mensagens", "5")
@@ -182,9 +188,7 @@ async function main(): Promise<void> {
     .option("--all-accounts", "varrer todas as contas de accounts.json", false)
     .parse();
 
-  const opts = program.opts<{
-    all: boolean; limit: string; query: string; dryRun: boolean; yes: boolean;
-    trashAfter: boolean; allowlist: string; resume: boolean; concurrency: string;
+  const opts = program.opts<RunOpts & {
     account?: string; allAccounts: boolean;
   }>();
 
@@ -228,20 +232,12 @@ async function main(): Promise<void> {
     accountsToRun = [undefined];
   }
 
-  const runOpts: RunOpts = {
-    resume: opts.resume, allowlist: opts.allowlist,
-    all: opts.all,
-    limit: opts.limit,
-    query: opts.query,
-    dryRun: opts.dryRun,
-    yes: opts.yes,
-    trashAfter: opts.trashAfter,
-    concurrency: opts.concurrency,
-  };
-
   // Confirmação prévia quando não dry-run e não --yes e vai executar
   if (!opts.dryRun && !opts.yes) {
     const label = accountsToRun.length === 1 && !accountsToRun[0] ? "conta única" : accountsToRun.map((a) => a?.id ?? "single").join(", ");
+    if (opts.blockUnresolved) console.warn("Listas não resolvidas serão bloqueadas localmente e movidas à lixeira.");
+    if (opts.confirmForms) console.warn("Formulários simples de cancelamento poderão ser enviados.");
+    console.warn("Bloqueios locais salvos movem marketing correspondente à lixeira.");
     const ok = await confirm(`Vai executar unsubscribe REAL para: ${label}. Continuar?`);
     if (!ok) { console.log("Cancelado."); return; }
   }
@@ -254,7 +250,7 @@ async function main(): Promise<void> {
 
   for (const account of accountsToRun) {
     try {
-      const { results, total, marketingCount } = await runForAccount(account, runOpts);
+      const { results, total, marketingCount } = await runForAccount(account, opts);
       grandTotal += total;
       grandMarketing += marketingCount;
       grandSuccess += results.filter((r) => r.status === "success").length;
@@ -263,6 +259,7 @@ async function main(): Promise<void> {
     } catch (err) {
       console.error(`Erro na conta ${account?.id ?? "single"}:`, (err as Error).message);
       if (accountsToRun.length === 1) throw err;
+      process.exitCode = 1;
       console.log("Continuando para próxima conta...");
     }
   }
