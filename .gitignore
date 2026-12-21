@@ -13,3 +13,4 @@ report.*.csv
 manual-review.txt
 manual-review.*.txt
 *.log
+.subscriptions/

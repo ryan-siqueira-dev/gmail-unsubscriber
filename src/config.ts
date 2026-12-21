@@ -4,6 +4,12 @@ import * as path from "path";
 export interface Account {
   id: string;
   email: string;
+  provider?: "gmail" | "imap";
+  imapHost?: string;
+  imapPort?: number;
+  imapUser?: string;
+  imapPasswordEnv?: string;
+  imapAccessTokenEnv?: string;
   credentialsPath?: string;
   tokenPath?: string;
 }
@@ -19,10 +25,19 @@ export function loadAccounts(): Account[] | null {
   try {
     const raw = JSON.parse(fs.readFileSync(ACCOUNTS_PATH, "utf-8")) as AccountsFile;
     if (!Array.isArray(raw.accounts) || raw.accounts.length === 0) return null;
+    const ids = new Set<string>();
+    for (const a of raw.accounts) {
+      if (!/^[a-z0-9_-]+$/i.test(a.id ?? "") || ids.has(a.id) || !a.email) throw new Error("Conta inválida ou ID duplicado");
+      ids.add(a.id);
+      a.provider ??= "gmail";
+      if (a.provider !== "gmail" && a.provider !== "imap") throw new Error(`Provedor inválido na conta ${a.id}`);
+      if (a.provider === "imap" && (!a.imapHost || !(a.imapPasswordEnv || a.imapAccessTokenEnv))) {
+        throw new Error(`Conta IMAP ${a.id} requer imapHost e variável de senha ou token OAuth`);
+      }
+    }
     return raw.accounts;
   } catch (err) {
-    console.warn(`Aviso: falha ao ler accounts.json: ${(err as Error).message}`);
-    return null;
+    throw new Error("Falha ao ler accounts.json", { cause: err });
   }
 }
 
